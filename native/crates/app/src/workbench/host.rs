@@ -347,9 +347,11 @@ pub(crate) fn start_open_window(args: Vec<String>, cwd: PathBuf, from_dock: bool
         Ok((parsed, _)) => parsed,
         Err(error) => return eprintln!("[windows] {error}"),
     };
-    // launchMainService.ts `start`: the url service takes a second instance's `--open-url`.
-    if let Some(url) = parsed.non_empty_string("open-url") {
-        return super::url_handler::open_system_url(url.to_owned(), cx);
+    // launchMainService.ts `start`: the url service takes a second instance's `--open-url`. The port's flag takes one
+    // url, so paths and `--wait` can come with it: they open below, as on a first start.
+    let open_url = parsed.non_empty_string("open-url");
+    if let Some(url) = open_url {
+        super::url_handler::open_system_url(url.to_owned(), cx);
     }
     let profile = CliProfile::from_args(&args, launched_from_cli);
     let mut command_line = CommandLine::from_args(&parsed, &cwd);
@@ -360,10 +362,10 @@ pub(crate) fn start_open_window(args: Vec<String>, cwd: PathBuf, from_dock: bool
     }
     let CommandLine { workspaces, folder_uris, folders_to_add, folders_to_remove, folder_uris_to_remove, mut files, new_window, reuse_window } = command_line;
     let setting = |key: &str, cx: &App| last_active.and_then(|handle| handle.read(cx).ok()).map(|workbench| workbench.setting(key));
-    // `--remove` folders leave the last active window, before any folder opens.
-    let mut removed_in_window = false;
+    // The last active window took the url or, before any folder opens, lost the `--remove` folders: no empty one opens.
+    let mut handled_in_window = open_url.is_some();
     if let Some(handle) = last_active.filter(|_| !folders_to_remove.is_empty() || !folder_uris_to_remove.is_empty()) {
-        removed_in_window = true;
+        handled_in_window = true;
         drop(handle.update(cx, |workbench, window, cx| {
             let existing = workbench.workspace().map(|workspace| workspace.folders.clone()).unwrap_or_default();
             let to_remove = super::workspace_editing::workspace_folders_to_remove(&existing, folders_to_remove, folder_uris_to_remove);
@@ -376,13 +378,13 @@ pub(crate) fn start_open_window(args: Vec<String>, cwd: PathBuf, from_dock: bool
         let files = std::mem::take(&mut files);
         open_window_request(None, WindowRequest { workspace: Some(Workspace::folder_uri(uri)), files, profile: profile.clone(), ..WindowRequest::default() }, cx);
     }
-    if parsed.positional.is_empty() && (!folder_uris.is_empty() || (removed_in_window && files.wait_marker.is_none())) {
+    if parsed.positional.is_empty() && (!folder_uris.is_empty() || (handled_in_window && files.wait_marker.is_none())) {
         return;
     }
     if parsed.positional.is_empty() {
         let in_new_window = new_window || profile.is_forced() || (!reuse_window && setting("window.openWithoutArgumentsInNewWindow", cx).is_none_or(|value| value == "on"));
-        // `--remove --folder-uri .. --wait`: the marker goes to the window the folders left, not to a new empty one.
-        match last_active.filter(|_| removed_in_window || !in_new_window) {
+        // `--open-url .. --wait` and `--remove --folder-uri .. --wait`: the marker goes to that window, not to a new empty one.
+        match last_active.filter(|_| handled_in_window || !in_new_window) {
             Some(handle) => drop(handle.update(cx, |workbench, window, cx| {
                 workbench.open_command_line_files(files, None, window, cx);
                 window.activate_window();
@@ -402,7 +404,9 @@ pub(crate) fn start_open_window(args: Vec<String>, cwd: PathBuf, from_dock: bool
         }));
     }
     // `shouldOpenNewWindow`: forced by the flags, else `window.openFoldersInNewWindow`, else new unless `--wait`.
+    // The window with the url stays: a reload for the folder would drop its prompt.
     let folder_in_new_window = match (new_window, reuse_window, setting("window.openFoldersInNewWindow", cx)) {
+        _ if open_url.is_some() => true,
         (_, true, _) => false,
         (true, _, _) => true,
         (_, _, Some(value)) if value == "on" || value == "off" => value == "on",
@@ -414,8 +418,8 @@ pub(crate) fn start_open_window(args: Vec<String>, cwd: PathBuf, from_dock: bool
         (_, _, Some(value)) if value == "on" || value == "off" => value == "on",
         _ => from_dock,
     };
-    // `--wait` waits on the window the folders left, not on a new empty one: a marker alone goes there.
-    let files_in_new_window = files_in_new_window && !(removed_in_window && files.is_empty());
+    // `--wait` waits on the window that took the url or lost the folders, not on a new empty one: a marker alone goes there.
+    let files_in_new_window = files_in_new_window && !(handled_in_window && files.is_empty());
     let mut files = Some(files).filter(|files| !files.is_empty() || files.wait_marker.is_some());
     for (index, path) in workspaces.into_iter().enumerate() {
         let reuse = index == 0 && !folder_in_new_window;

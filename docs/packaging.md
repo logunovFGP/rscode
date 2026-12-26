@@ -85,6 +85,8 @@ The x64 artifact contains both the current-user and all-users installers, signed
 
 After a successful Windows x64 run, GitHub Actions commits the installer to the `windows-installer` branch as `RSCodeUserSetup-x64.exe` using Git LFS. The branch gets the signed installer when signing runs and the unsigned installer for ordinary manual runs. The Microsoft Store workflow still requires archives for both architectures, so publishing a stable release to the Store requires a separately built arm64 archive.
 
+**Trap:** a setup from before the `rscode:` scheme, or its files copied over a newer install, leaves the newer setup's `shell\open\command` in the registry, and those builds do not read its `--open-url -- "%1"`: links do nothing useful until the next update. No released setup can remove a key it does not know, so to go back, uninstall the newer version first (`port/tools/windows/code.iss` deletes the key then), then install the older one. After a rollback in place, uninstall and install again. Say so in the release notes of the first version that registers the scheme.
+
 **Trap:** the login keychain stays locked in an ssh session, so codesign with a Developer ID fails there with `errSecInternalComponent`. `inGuiSession` in `port/tools/macos/package-app` writes the commands to a `.command` file that Terminal opens in the GUI session and waits for its exit code. A build machine with no user logged in at the screen cannot sign with a Developer ID.
 
 **Trap:** an ad-hoc signed app can be packaged and started, but it can never update: `app/src/update/install.rs::verify_signature` refuses when the installed bundle has no Team ID. A test of the update path needs a Developer ID.

@@ -651,3 +651,32 @@ fn adding_a_folder_with_no_window_opens_it(cx: &mut TestAppContext) {
     assert_eq!(open_workspaces(cx), [Some(local)]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A second instance's `--open-url` with paths or `--wait` keeps both: the file and the marker go to the window that takes
+/// the url, a folder opens in its own window, and a url alone opens no window.
+#[gpui::test]
+fn an_open_url_keeps_the_files_folders_and_wait_marker_that_come_with_it(cx: &mut TestAppContext) {
+    let (dir, local, _) = local_and_vfs("cli-open-url-wait");
+    std::fs::write(dir.join("notes.txt"), "one\n").unwrap();
+    open_workspace(&config::workspace::Workspace::folder(dir.clone()), cx);
+    cx.run_until_parked();
+    let url = format!("{}://publisher.name/callback", super::super::url_handler::URL_PROTOCOL);
+    let launch = |args: &[&str], cx: &mut TestAppContext| {
+        let args = ["", "--open-url", &url].iter().chain(args).map(|arg| arg.to_string()).collect();
+        cx.update(|cx| super::start_open_window(args, dir.clone(), false, true, cx));
+        cx.run_until_parked();
+    };
+    launch(&[], cx);
+    let handles = workbenches(cx);
+    assert_eq!(handles.len(), 1, "the url alone");
+    let marker = dir.join("marker").to_string_lossy().into_owned();
+    launch(&["--wait", "--waitMarkerFilePath", &marker], cx);
+    assert_eq!(workbenches(cx).len(), 1, "no empty window opens for the marker");
+    assert_eq!(cx.update(|cx| handles[0].read(cx).unwrap().wait_markers.clone()), [PathBuf::from(&marker)]);
+    launch(&["notes.txt"], cx);
+    let opened = cx.update(|cx| handles[0].read(cx).unwrap().editors.active().map(|editor| editor.document().path.clone()));
+    assert_eq!(opened, Some(dir.join("notes.txt")));
+    launch(&["p", "--reuse-window"], cx);
+    assert_eq!(open_workspaces(cx), [Some(config::workspace::Workspace::folder(dir.clone())), Some(local)], "the window with the url keeps its folder");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
