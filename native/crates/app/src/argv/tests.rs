@@ -176,4 +176,6 @@ fn a_protocol_url_cannot_add_flags() {
     assert_eq!(protocol_url_args(direct.clone()), direct);
     let other = strings(&["rscode", "a.txt", "--", "--open-url"]);
     assert_eq!(protocol_url_args(other.clone()), other);
+    let files = strings(&["rscode", "--", "--open-url", "--", "a.txt", "b.txt"]);
+    assert_eq!(protocol_url_args(files.clone()), files);
 }
