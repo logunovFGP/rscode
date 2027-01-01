@@ -138,8 +138,8 @@ pub(super) async fn handle_url(workbench: &WeakEntity<Workbench>, uri: Uri, trus
 async fn open_file_url(workbench: &WeakEntity<Workbench>, raw_path: &str, new_window: bool, cx: &mut AsyncWindowContext) -> bool {
     let (path, line) = parse_line_and_column(raw_path);
     // `URI.file(uri.fsPath)`: `/C:/a` is `c:\a` on Windows.
-    let path = PathBuf::from(Uri::file(&path).fs_path());
-    let openable = Openable::of(path.clone());
+    let Ok(file) = Uri::try_file(&path) else { return false };
+    let path = PathBuf::from(file.fs_path());
     // A protocol url opens a workspace file, or a file or folder (`fileUri`).
     let ask = workbench.update(cx, |workbench, _| workbench.setting("security.promptForLocalFileProtocolHandling") != json!(false)).unwrap_or(true);
     if ask {
@@ -162,7 +162,7 @@ async fn open_file_url(workbench: &WeakEntity<Workbench>, raw_path: &str, new_wi
     }
     let _ = workbench.update_in(cx, |workbench, window, cx| {
         let at = line.map(|(line, column)| (line as u32, column as u32));
-        workbench.open_window(vec![openable], at, new_window, window, cx);
+        workbench.open_window(vec![Openable::of(path)], at, new_window, window, cx);
     });
     true
 }
@@ -350,6 +350,10 @@ mod tests {
         let (other, _) = cx.add_window_view(|_, cx| Workbench::new(theme.clone(), app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
         workbench.update_in(cx, |_, window, _| window.activate_window());
+        // A protocol URI can have an authority and a path which cannot become a file URI.
+        cx.cx.update(|cx| open_system_urls(vec![format!("{URL_PROTOCOL}://file////invalid")], cx));
+        cx.run_until_parked();
+        assert!(workbench.read_with(cx, |workbench, _| workbench.dialogs.is_empty() && workbench.editors.active().is_none()));
         let url = format!("{URL_PROTOCOL}://file{}:2:1", url_path(&file));
         for answer in [1, 0] {
             let args = ["rscode", "--open-url", "--", &url, "--new-window", "extra.txt"].map(String::from).to_vec();
