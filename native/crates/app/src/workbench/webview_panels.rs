@@ -9,7 +9,7 @@ use std::rc::Rc;
 use exthost::session::{URL_PROTOCOL, VSBUFFER_KEY};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use gpui::{App, Bounds, Context, Div, Keystroke, Modifiers, Pixels, Window, canvas, div, prelude::*};
+use gpui::{App, Bounds, Context, Div, FocusHandle, Keystroke, Modifiers, Pixels, Window, canvas, div, prelude::*};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -47,7 +47,9 @@ pub struct WebviewPanels {
     /// The view states the host heard last.
     view_states: Value,
     /// The panel whose `webview/context` menu showed last, where its Cut, Copy and Paste run.
-    context_menu_panel: Option<String>,
+    pub(super) context_menu_panel: Option<String>,
+    /// Only the image viewer asked to copy may answer with clipboard bytes.
+    pub(super) pending_image_copy: Option<String>,
 }
 
 /// webviewEditorInput.ts `WebviewInput.resource`: `webview-panel/webview-<providerId>-<resourceId>`, the provider id
@@ -365,7 +367,7 @@ impl Workbench {
         // The modal part covers the grid's webviews.
         let modal = self.modal_group_open().then(|| self.editors.group_tabs(crate::editor::MODAL_GROUP)).and_then(|(editors, active)| active.map(|index| &editors[index]));
         let modal = modal.map(|editor| (editor.document().scheme.clone(), editor.document().path.clone(), editor.model_id));
-        let gpui_focused = window.focused(cx).is_some();
+        let mut gpui_focused = window.focused(cx).is_some();
         let mut created = Vec::new();
         let mut revived = Vec::new();
         for panel in &mut self.webview_panels.panels {
@@ -383,7 +385,16 @@ impl Workbench {
             panel.covered = !panel.has_element() && (covered || modal.as_ref().is_some_and(|modal| !panel.covers(modal)));
             match (&panel.webview, shown) {
                 (Some(webview), true) if panel.covered => webview.hide(),
-                (Some(webview), true) if gpui_focused => webview.release_keyboard(),
+                (Some(webview), true) => {
+                    // A click can focus WebView2 a frame before the host page's 250 ms focus poll.
+                    if webview.take_native_focus(window) && gpui_focused && webview.has_keyboard() {
+                        window.blur(cx);
+                        gpui_focused = window.focused(cx).is_some();
+                    }
+                    if gpui_focused {
+                        webview.release_keyboard();
+                    }
+                }
                 (Some(webview), false) if panel.retain_context_when_hidden => webview.hide(),
                 (Some(_), false) => panel.webview = None,
                 _ => {}
@@ -615,8 +626,12 @@ impl Workbench {
                 self.handle_release_notes_message(&message);
             }
             "onmessage" if panel.media.is_some() => {
-                let message = data["message"].as_str().and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default();
-                self.handle_media_preview_message(&event.id, &message, window, cx);
+                let message: Value = data["message"].as_str().and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default();
+                if message["type"] == "copy-image" {
+                    self.finish_image_copy(&event.id, data, cx);
+                } else {
+                    self.handle_media_preview_message(&event.id, &message, window, cx);
+                }
             }
             "onmessage" => {
                 // serializeWebviewMessage ran in the host page's bridge: JSON text, the ArrayBuffers as base64.
@@ -945,6 +960,14 @@ impl Workbench {
     /// On Windows the host page leaves paste shortcuts to WebView2.
     /// shortcut: a custom menu's item (`action-menu-item`) with the focus does not count as the active webview editor's.
     pub(super) fn run_in_webview(&mut self, command: &str, args: &[Value]) -> bool {
+        // mediaPreviewActions.ts `registerImageViewerCopyCommand`: a focused viewer copies the image, not a selection.
+        if command == "copy" && args.is_empty()
+            && let Some(panel) = self.active_media_panel()
+            && panel.webview.as_ref().is_some_and(Webview::has_keyboard)
+            && self.request_image_copy(panel.handle.clone())
+        {
+            return true;
+        }
         let webview = if args.first().is_some_and(|arg| arg.get("webview").is_some()) {
             let Some(handle) = self.webview_panels.context_menu_panel.clone() else { return false };
             self.webview_panel_mut(&handle).and_then(|panel| panel.webview.as_mut())
@@ -1118,13 +1141,45 @@ pub(super) fn page_keydown(data: &Value, element: bool, window: &mut Window, cx:
     }
 }
 
+/// The GPUI element that had the focus at a webview's last render. A click into the webview gives it the native keyboard
+/// at once, but GPUI's focus stays where it was until the host page reports `did-focus`, up to 250 ms later
+/// (docs/webviews.md, Traps). A render in between must not take the keyboard back, so only a focus that moved does.
+#[derive(Default)]
+pub(super) struct GpuiFocus(pub(super) Option<FocusHandle>);
+
+impl GpuiFocus {
+    /// Whether GPUI focused another of its elements since the last call: the webview gives the keyboard back.
+    pub(super) fn moved(&mut self, focused: &Option<FocusHandle>) -> bool {
+        let moved = focused.is_some() && *focused != self.0;
+        self.0.clone_from(focused);
+        moved
+    }
+}
+
 /// A `did-keydown` from the host page as the keystroke GPUI would have seen: index.html forwards the keys its
 /// frame does not handle, which upstream go to the workbench's keybinding service.
 pub(super) fn keystroke(data: &Value) -> Option<Keystroke> {
     let code = data["code"].as_str().unwrap_or_default();
     let key = data["key"].as_str()?;
     let key = if let Some(letter) = code.strip_prefix("Key") {
-        letter.to_ascii_lowercase()
+        // `code` names the key of a US layout. `keyCode` follows the layout, also a Cyrillic one, whose `key` is no
+        // Latin letter. So does a key that types punctuation, as AZERTY's `,` on `KeyM`: with Shift its `key` is `?`,
+        // but it stays the comma key.
+        match data["keyCode"].as_u64().unwrap_or_default() {
+            key_code @ 65..=90 => char::from(key_code as u8).to_ascii_lowercase().to_string(),
+            186 => ";".into(),
+            187 => "=".into(),
+            188 => ",".into(),
+            189 => "-".into(),
+            190 => ".".into(),
+            191 => "/".into(),
+            192 => "`".into(),
+            219 => "[".into(),
+            220 => "\\".into(),
+            221 => "]".into(),
+            222 => "'".into(),
+            _ => letter.to_ascii_lowercase(),
+        }
     } else if let Some(digit) = code.strip_prefix("Digit") {
         digit.to_owned()
     } else if key != "Delete"
@@ -1164,6 +1219,20 @@ pub(super) fn over_webviews(overlay: impl IntoElement) -> gpui::AnyElement {
 mod tests {
     use super::*;
 
+    /// rscode#1615: a webview keeps the keyboard while the focus of before the click stands, and gives it back when an
+    /// element is focused after `did-focus` blurred GPUI, the same element included.
+    #[gpui::test]
+    fn a_webview_gives_the_keyboard_back_only_when_the_focus_moves(cx: &mut gpui::TestAppContext) {
+        let [search, editor] = cx.update(|cx| [cx.focus_handle(), cx.focus_handle()].map(Some));
+        let mut focus = GpuiFocus(search.clone());
+        assert!(!focus.moved(&search), "a render between the click and `did-focus`");
+        assert!(!focus.moved(&None), "`did-focus` blurred GPUI");
+        assert!(!focus.moved(&None));
+        assert!(focus.moved(&search), "a click back into the input");
+        assert!(!focus.moved(&search));
+        assert!(focus.moved(&editor));
+    }
+
     #[test]
     fn maps_forwarded_key_events_to_keystrokes() {
         let event = |key: &str, code: &str, meta: bool, shift: bool| json!({ "key": key, "code": code, "metaKey": meta, "shiftKey": shift });
@@ -1177,6 +1246,27 @@ mod tests {
         assert_eq!(parsed(event("ArrowUp", "ArrowUp", false, false)), Some("up".into()));
         assert_eq!(parsed(event("Escape", "Escape", false, false)), Some("escape".into()));
         assert_eq!(parsed(event("Shift", "ShiftLeft", false, true)), None);
+    }
+
+    /// rscode#1775: keyboardEvent.ts reads `keyCode`, which follows the keyboard layout, not `code`.
+    #[test]
+    fn letter_keys_follow_the_keyboard_layout() {
+        let parsed = |key: &str, code: &str, key_code: u32| keystroke(&json!({ "key": key, "code": code, "keyCode": key_code, "ctrlKey": true })).unwrap().key;
+        // AZERTY
+        assert_eq!(parsed("a", "KeyQ", 65), "a");
+        assert_eq!(parsed("q", "KeyA", 81), "q");
+        assert_eq!(parsed("z", "KeyW", 90), "z");
+        assert_eq!(parsed(",", "KeyM", 188), ",");
+        assert_eq!(parsed("?", "KeyM", 188), ",", "with Shift");
+        assert_eq!(parsed("m", "Semicolon", 77), "m");
+        // Dvorak
+        assert_eq!(parsed("'", "KeyQ", 222), "'");
+        assert_eq!(parsed(">", "KeyE", 190), ".", "with Shift");
+        // Russian
+        assert_eq!(parsed("ф", "KeyA", 65), "a");
+        assert_eq!(parsed("ф", "KeyA", 0), "a");
+        // An input method's key.
+        assert_eq!(parsed("Process", "KeyA", 229), "a");
     }
 
     /// GPUI on Linux names the keypad's operators so, which `Chord::from_keystroke` reads as `numpad_add` and the like.
@@ -1334,6 +1424,77 @@ mod tests {
             let claimed = workbench.update_in(cx, |workbench, window, cx| workbench.custom_text_editor_undo(id, |_| None, window, cx).is_some());
             assert!(!claimed, "{id}");
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn webview2_keeps_keyboard_through_render_before_did_focus(cx: &mut gpui::TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        let got_focus = Rc::new(Cell::new(None));
+        let keyboard = Rc::new(Cell::new(false));
+        workbench.update_in(cx, |workbench, window, cx| {
+            let init = json!({ "title": "Preview", "panelOptions": {}, "webviewOptions": {} });
+            drop(workbench.handle_webview_request("$createWebviewPanel", &[json!({ "id": "ext" }), json!("h1"), json!("preview"), init, json!({ "viewColumn": 0, "preserveFocus": true })], window, cx));
+            window.focus(&workbench.editor_focus, cx);
+            assert!(workbench.editor_focus.is_focused(window));
+            workbench.webview_panel_mut("h1").unwrap().webview = Some(Webview::for_focus_test(got_focus.clone(), keyboard.clone()));
+            keyboard.set(true);
+            got_focus.set(Some(window.focus_request_generation()));
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            drop(window.draw(cx));
+            assert!(window.focused(cx).is_none());
+            assert!(keyboard.get(), "the render must not release WebView2's keyboard");
+            assert_eq!(got_focus.get(), None);
+        });
+
+        workbench.update_in(cx, |workbench, window, cx| {
+            window.focus(&workbench.editor_focus, cx);
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            drop(window.draw(cx));
+            assert!(workbench.read(cx).editor_focus.is_focused(window));
+            assert!(!keyboard.get(), "refocusing the editor releases WebView2's keyboard");
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    fn webview2_pending_got_focus_yields_to_newer_editor_focus(cx: &mut gpui::TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        let got_focus = Rc::new(Cell::new(None));
+        let keyboard = Rc::new(Cell::new(false));
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_untitled(None, window, cx);
+            let init = json!({ "title": "Preview", "panelOptions": {}, "webviewOptions": {} });
+            drop(workbench.handle_webview_request("$createWebviewPanel", &[json!({ "id": "ext" }), json!("h1"), json!("preview"), init, json!({ "viewColumn": SIDE_GROUP, "preserveFocus": true })], window, cx));
+            workbench.webview_panel_mut("h1").unwrap().webview = Some(Webview::for_focus_test(got_focus.clone(), keyboard.clone()));
+            window.blur(cx);
+            let focus_request_generation = window.focus_request_generation_reader();
+            keyboard.set(true);
+            got_focus.set(Some(focus_request_generation()));
+            window.focus(&workbench.editor_focus, cx);
+            assert!(workbench.editor_focus.is_focused(window));
+            assert!(keyboard.get(), "the programmatic focus request leaves Win32 focus in WebView2 until render");
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            drop(window.draw(cx));
+            let workbench = workbench.read(cx);
+            let panel = workbench.webview_panels.panels.iter().find(|panel| panel.handle == "h1").unwrap();
+            assert!(panel.webview.is_some() && !panel.covered, "the webview remains visible beside the text editor");
+            assert!(workbench.editor_focus.is_focused(window));
+            assert!(!keyboard.get(), "the render releases WebView2's keyboard");
+            assert_eq!(got_focus.get(), None);
+        });
     }
 
     /// webviewElement.ts `did-context-menu`: `MenuId.WebviewContext` in the press's `data-vscode-context` keys and

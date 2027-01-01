@@ -15,6 +15,7 @@ const source = join(targetDir, `RSCode-win32-${arch}`);
 const out = process.env.OUT ?? targetDir;
 const productPath = join(source, 'resources/app/product.json');
 const product = JSON.parse(readFileSync(productPath, 'utf8'));
+if (typeof product.urlProtocol !== 'string' || !/^[a-z][a-z0-9+.-]*$/i.test(product.urlProtocol)) throw new Error('Expected a product URL scheme');
 product.target = target;
 if (process.env.RELEASE) {
 	product.release = Number(process.env.RELEASE);

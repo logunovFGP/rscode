@@ -164,6 +164,11 @@ pub(crate) fn guess_compositor() -> &'static str {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn missing_display() -> bool {
+    std::env::var_os("GPUI_HEADLESS").is_none() && guess_compositor() == "headless"
+}
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -190,6 +195,14 @@ use workbench::Workbench;
 fn main() -> anyhow::Result<()> {
     perf::mark("code/didStartMain");
     let args = argv::protocol_url_args(std::env::args().collect());
+    #[cfg(target_os = "macos")]
+    if let Some(cwd) = std::env::var_os(update::install::RELAUNCH_CWD) {
+        // SAFETY: still single-threaded. Do not pass the updater's directory to child processes.
+        unsafe { std::env::remove_var(update::install::RELAUNCH_CWD) };
+        if let Err(err) = std::env::set_current_dir(cwd) {
+            eprintln!("Update working directory unavailable, keeping the launch directory: {err}");
+        }
+    }
     let cli_start = cli::is_cli_start(std::env::var_os("ELECTRON_RUN_AS_NODE").is_some(), &args);
     if !cli_start {
         // An inherited one would reach the extension host and every program the app starts.
@@ -249,6 +262,11 @@ fn main() -> anyhow::Result<()> {
     if launch::send_to_running_instance(&socket, &args, &working_dir) {
         return Ok(());
     }
+    // A shell without a display can forward to an existing window, but must not claim the socket itself.
+    #[cfg(target_os = "linux")]
+    if missing_display() {
+        anyhow::bail!("Missing X server or $DISPLAY");
+    }
     let launches = launch::listen(&socket);
     #[cfg(unix)]
     let listening = launches.is_some();
@@ -282,8 +300,8 @@ fn main() -> anyhow::Result<()> {
     // opens an empty window with the file.
     let command_line = workbench::command_line::CommandLine::from_args(&parsed, &working_dir);
     let development = ExtensionDevelopment::from_args(&args)?;
-    // An unbundled build gets no `open-url` event: `--open-url <url>` hands the url in.
-    let open_url = flag_value("--open-url");
+    // app.ts `resolveInitialProtocolUrls`: Windows and Linux pass the URL on the command line.
+    let open_url = parsed.protocol_url().map_err(anyhow::Error::msg)?;
     let shell_env_error = apply_shell_env(args.iter().any(|arg| arg == "--force-disable-user-env"), &user_data);
     #[cfg(target_os = "linux")]
     use_shared_memory_webview_frames();
@@ -303,6 +321,7 @@ fn main() -> anyhow::Result<()> {
     UserExtensions::new(extensions_folder.clone(), &VERSION).clean_up()?;
     // storageMainService.ts: no storage during extension tests, so each test run starts empty.
     let extension_tests = development.as_ref().is_some_and(|development| development.tests_path.is_some());
+    let hidden_window_mode = launch::is_hidden_window_mode(parsed.flag("hidden-window"), extension_tests);
     let shared_storage = match extension_tests {
         true => Arc::new(Mutex::new(storage::Storage::in_memory())),
         // Port decision: in portable mode the shared data stays in `<portable>/shared-data` too.
@@ -318,13 +337,8 @@ fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     touch_bar::ignore_stale_finder_observations();
     let application = application();
-    // A click on the Dock icon without a window opens an empty one, as `app.on('activate')` does in app.ts.
-    application.on_reopen(|cx| {
-        if cx.windows().is_empty() {
-            open_window_or_log(WindowRequest::default(), cx);
-        }
-    });
-    // app.ts `open-url` and `open-file`: the bundle's CFBundleURLTypes route `code-oss://` urls here, its
+    application.on_reopen(reopen);
+    // app.ts `open-url` and `open-file`: the bundle's CFBundleURLTypes route `rscode://` urls here, its
     // CFBundleDocumentTypes the files and folders opened from Finder or dropped on the Dock as `file://` urls.
     let (url_sender, mut urls) = futures::channel::mpsc::unbounded::<Vec<String>>();
     application.on_open_urls(move |opened| drop(url_sender.unbounded_send(opened)));
@@ -363,8 +377,17 @@ fn main() -> anyhow::Result<()> {
         .detach();
         cx.set_global(user_data_profile::UserDataProfilesService::load(&app.user_data, &app.user_extensions_folder));
         cx.set_global(app);
-        #[cfg(target_os = "macos")]
-        workbench::watch_macos_quit(cx);
+        if hidden_window_mode {
+            cx.set_global(launch::HiddenWindowMode);
+        }
+        // The Dock on macOS and the session end on Windows quit through the app's quit callback, not the workbench's Quit command.
+        workbench::watch_app_quit(cx);
+        // app.focus({ steal: true }) before the first window: on macOS AppKit ignores an activation requested after the
+        // key window is already ordered front (workbench/host.rs activate_window has the mechanism).
+        let hidden_application = exact_restore.is_some_and(|exact| exact.hide_application);
+        if !hidden_application && !hidden_window_mode {
+            cx.activate(true);
+        }
         for window in restored {
             open_window_or_log(restored_request(window), cx);
         }
@@ -373,7 +396,7 @@ fn main() -> anyhow::Result<()> {
             if opened == 0 && cx.windows().is_empty() {
                 std::process::exit(1);
             }
-            if let Some(handle) = files_window {
+            if let Some(handle) = files_window.filter(|_| !hidden_window_mode) {
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
             }
         }
@@ -388,10 +411,8 @@ fn main() -> anyhow::Result<()> {
             launch::handle_launches(launches, cx);
         }
         // windowsMainService.ts `open`: an exact restore of a hidden app hides it again.
-        if exact_restore.is_some_and(|exact| exact.hide_application) {
+        if hidden_application {
             cx.hide();
-        } else {
-            cx.activate(true);
         }
     });
     // extensionHostStarter.ts `onWillShutdown`: the windows are closed; the extension hosts get their grace time to run
@@ -402,6 +423,8 @@ fn main() -> anyhow::Result<()> {
         let _ = std::fs::remove_file(&socket);
     }
     exthost::wait_for_exits();
+    // What the extensions stored in `deactivate`.
+    storage::flush_all();
     Ok(())
 }
 
@@ -427,7 +450,7 @@ pub(crate) struct WindowRequest {
     pub files: workbench::command_line::FilesToOpen,
     pub development: Option<ExtensionDevelopment>,
     pub host_debug: ExtensionHostDebug,
-    open_url: Option<String>,
+    open_url: Option<argv::ProtocolUrl>,
     screenshot: Option<PathBuf>,
     screenshot_keys: Vec<Keystroke>,
     screenshot_input: String,
@@ -566,11 +589,52 @@ pub(crate) fn open_window_or_log(request: WindowRequest, cx: &mut App) {
     }
 }
 
+/// A click on the Dock icon without a window opens an empty one, as `app.on('activate')` does in app.ts.
+/// AppKit can deliver a click made while the app starts before `applicationDidFinishLaunching:`. Then there is no
+/// `AppState` yet and the click does nothing, as with app.ts `windowsMainService?.`: the start opens its own windows.
+fn reopen(cx: &mut App) {
+    if cx.has_global::<AppState>() && cx.windows().is_empty() {
+        open_window_or_log(WindowRequest::default(), cx);
+    }
+}
+
+#[gpui::test]
+fn a_dock_click_before_the_app_finished_launching_opens_no_window(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        assert!(!cx.has_global::<AppState>());
+        reopen(cx);
+        assert!(cx.windows().is_empty());
+    });
+}
+
+/// windowImpl.ts: a hidden extension test window uses the saved bounds alone. Restoring
+/// fullscreen or maximizing can order the window front even if it starts hidden.
+fn hide_test_window(options: &mut WindowOptions) {
+    options.show = false;
+    options.focus = false;
+    options.window_bounds = options.window_bounds.map(|state| WindowBounds::Windowed(state.get_bounds()));
+}
+
+#[test]
+fn hidden_windows_keep_their_bounds_without_showing_or_taking_focus() {
+    let bounds = Bounds::new(point(px(10.), px(20.)), size(px(800.), px(600.)));
+    for state in [WindowBounds::Windowed(bounds), WindowBounds::Maximized(bounds), WindowBounds::Fullscreen(bounds)] {
+        let mut options = WindowOptions { window_bounds: Some(state), focus: true, show: true, ..Default::default() };
+        hide_test_window(&mut options);
+        assert!(!options.show && !options.focus);
+        assert!(matches!(options.window_bounds, Some(WindowBounds::Windowed(frame)) if frame == bounds));
+    }
+}
+
 /// windowsMainService.ts `openInBrowserWindow`: a window with its own settings, storage, trust, extension host and
 /// workbench, as each reference window has.
 pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<gpui::WindowHandle<Workbench>> {
     let (prepared, ui) = prepare_window(request, cx)?;
     let (mut options, minimized, simple_full_screen) = window_options(&prepared, ui, cx);
+    let hidden = cx.has_global::<launch::HiddenWindowMode>();
+    if hidden {
+        hide_test_window(&mut options);
+    }
     // windowImpl.ts `setFullScreen`: restore the window first so GPUI does not open a native full-screen Space.
     let enters_simple_full_screen = match options.window_bounds {
         Some(WindowBounds::Fullscreen(bounds)) if simple_full_screen => {
@@ -592,7 +656,7 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
             workbench
         })
     })?;
-    if minimized {
+    if minimized && !hidden {
         window.update(cx, |_, window, _| window.minimize_window())?;
     }
     if enters_simple_full_screen {
@@ -625,7 +689,7 @@ struct PreparedWindow {
     files: workbench::command_line::FilesToOpen,
     development: Option<ExtensionDevelopment>,
     host_debug: ExtensionHostDebug,
-    open_url: Option<String>,
+    open_url: Option<argv::ProtocolUrl>,
     screenshot: Option<PathBuf>,
     screenshot_keys: Vec<Keystroke>,
     screenshot_input: String,
@@ -918,6 +982,7 @@ fn build_workbench(prepared: PreparedWindow, window: &mut Window, cx: &mut gpui:
     cx.observe_window_appearance(window, |workbench, _, cx| workbench.host_color_scheme_changed(cx)).detach();
     workbench.sync_app_icon();
     workbench.apply_proxy_settings();
+    workbench.apply_extensions_request_timeout();
     let window_logs = exthost::session::window_logs_path(&user_data);
     workbench.register_window_log(window_logs.join("renderer.log"));
     let home = home_dir().unwrap_or_default();
@@ -1008,7 +1073,7 @@ fn build_workbench(prepared: PreparedWindow, window: &mut Window, cx: &mut gpui:
     workbench.show_release_notes_after_update(args.iter().any(|arg| arg == "--skip-release-notes"), window, cx);
     perf::set_startup_editors(workbench.visible_editor_ids());
     perf::mark("code/didRestoreEditors");
-    if let Some(url) = &open_url {
+    if let Some(url) = open_url {
         workbench.open_protocol_url(url, window, cx);
     }
     let launch = HostLaunch { process: HostProcess::Runtime(runtime), user_data: user_data.clone() };
