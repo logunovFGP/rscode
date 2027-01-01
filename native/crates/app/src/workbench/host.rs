@@ -40,7 +40,7 @@ pub(super) enum FocusMode {
 
 /// windowImpl.ts `focus`: brings `window` to the front, and with `Force` the application too. Does nothing in
 /// hidden-window mode: such an instance must never activate the app (launchMainService.ts `start`).
-fn activate_window(window: &mut Window, focus: FocusMode, cx: &App) {
+pub(super) fn activate_window(window: &mut Window, focus: FocusMode, cx: &App) {
     if cx.has_global::<crate::launch::HiddenWindowMode>() {
         return;
     }

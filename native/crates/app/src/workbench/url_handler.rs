@@ -103,7 +103,7 @@ pub(crate) fn open_system_urls(urls: Vec<String>, cx: &mut gpui::App) {
 pub(super) fn open_system_url(url: ProtocolUrl, cx: &mut gpui::App) {
     match super::host::last_active_workbench(cx) {
         Some(handle) => drop(handle.update(cx, |workbench, window, cx| {
-            window.activate_window();
+            super::host::activate_window(window, super::host::FocusMode::Transfer, cx);
             workbench.open_protocol_url(url, window, cx);
         })),
         None => super::host::open_window_or_log(crate::WindowRequest { open_url: Some(url), ..crate::WindowRequest::default() }, cx),

@@ -665,6 +665,24 @@ fn only_a_launch_takes_the_focus_from_another_app(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[gpui::test]
+fn a_forwarded_protocol_url_respects_hidden_window_mode(cx: &mut TestAppContext) {
+    let (_workbench, window) = empty_window(cx);
+    let vcx = &mut VisualTestContext::from_window(window, cx);
+    for hidden in [false, true] {
+        vcx.deactivate_window();
+        vcx.run_until_parked();
+        if hidden {
+            vcx.update(|_, cx| cx.set_global(crate::launch::HiddenWindowMode));
+        }
+        vcx.update(|_, cx| cx.defer(|cx| {
+            super::start_open_window(["rscode", "--open-url=rscode://callback"].map(String::from).to_vec(), std::path::PathBuf::new(), false, false, cx);
+        }));
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|window, _| window.is_window_active()), !hidden);
+    }
+}
+
 /// windowsMainService.ts `openInBrowserWindow` focuses a reused window before its load: a launch activates it while the
 /// old session still ends, and a hidden instance activates it neither then nor once the folder loaded.
 #[gpui::test]
