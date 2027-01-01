@@ -829,12 +829,26 @@ fn url_handler_confirms_the_callback_and_keeps_paths_and_wait_markers(cx: &mut T
     handles[0].update(cx, |workbench, _, cx| {
         assert_eq!(workbench.dialogs.len(), 1);
         assert!(workbench.dialogs[0].dialog.message.contains("Example"));
+        // Simulate the new extension host reusing the numeric handle before confirmation.
+        workbench.unregister_uri_handler(7);
+        workbench.register_uri_handler(7, "publisher.other", "Other");
+        workbench.register_uri_handler(8, "publisher.name", "Example");
+        workbench.close_custom_dialog(0, cx);
+    }).unwrap();
+    cx.run_until_parked();
+    let callbacks = || receiver.try_iter().filter(|message| message.method == "$handleExternalUri").map(|message| message.args).collect::<Vec<_>>();
+    assert_eq!(callbacks(), [vec![json!(8), Uri::parse(&url).unwrap().to_json()]]);
+    launch(&[], cx);
+    handles[0].update(cx, |workbench, _, cx| {
+        // A handler that registers after confirmation gets the buffered URI exactly once.
+        workbench.unregister_uri_handler(8);
         workbench.dialogs[0].checked = true;
         workbench.close_custom_dialog(0, cx);
     }).unwrap();
     cx.run_until_parked();
-    let callback = receiver.try_iter().find(|message| message.method == "$handleExternalUri").unwrap();
-    assert_eq!(callback.args, [json!(7), Uri::parse(&url).unwrap().to_json()]);
+    assert!(callbacks().is_empty());
+    handles[0].update(cx, |workbench, _, _| workbench.register_uri_handler(9, "publisher.name", "Example")).unwrap();
+    assert_eq!(callbacks(), [vec![json!(9), Uri::parse(&url).unwrap().to_json()]]);
     drop(receiver);
     let marker = dir.join("marker").to_string_lossy().into_owned();
     launch(&["--wait", "--waitMarkerFilePath", &marker], cx);

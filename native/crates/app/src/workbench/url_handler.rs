@@ -202,12 +202,12 @@ async fn handle_extension_url(workbench: &WeakEntity<Workbench>, uri: Uri, trust
         return false;
     }
     let extension = uri.authority.to_lowercase();
-    let Ok((handler, display_name, confirmed)) = workbench.update(cx, |workbench, _| {
+    let Ok((display_name, confirmed)) = workbench.update(cx, |workbench, _| {
         let handler = workbench.urls.handlers.iter().find(|handler| handler.extension == extension);
         let installed = workbench.extensions.iter().find(|installed| installed.id.eq_ignore_ascii_case(&extension));
         let installed_name = installed.map(|installed| installed.description["displayName"].as_str().unwrap_or(&installed.id).to_owned());
         let display_name = handler.map(|handler| handler.display_name.clone()).or(installed_name);
-        (handler.map(|handler| handler.handle), display_name, workbench.did_user_trust_extension(&extension))
+        (display_name, workbench.did_user_trust_extension(&extension))
     }) else {
         return false;
     };
@@ -233,9 +233,12 @@ async fn handle_extension_url(workbench: &WeakEntity<Workbench>, uri: Uri, trust
             let _ = workbench.update(cx, |workbench, _| workbench.confirm_extension(&extension));
         }
     }
-    let _ = workbench.update(cx, |workbench, _| match handler {
-        Some(handle) => workbench.host.send("ExtHostUrls", "$handleExternalUri", vec![json!(handle), uri.to_json()]),
-        None => {
+    // Adding a folder can restart the extension host while the confirmation is open. The user
+    // approved this extension id, not a handle that a different extension can now own.
+    let _ = workbench.update(cx, |workbench, _| {
+        if let Some(handler) = workbench.urls.handlers.iter().find(|handler| handler.extension == extension) {
+            workbench.host.send("ExtHostUrls", "$handleExternalUri", vec![json!(handler.handle), uri.to_json()]);
+        } else {
             workbench.urls.buffer.push((extension.clone(), Instant::now(), uri));
             // ActivationKind.Immediate
             drop(workbench.host.call("ExtHostExtensionService", "$activateByEvent", vec![json!(format!("onUri:{extension}")), json!(1)]));
